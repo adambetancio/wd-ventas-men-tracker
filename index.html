@@ -48,6 +48,12 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; } td, th { text
 dialog { width: min(560px,calc(100% - 30px)); border: 1px solid #d1d5db; border-radius: 12px; padding: 22px; }
 dialog::backdrop { background: rgba(0,0,0,.35); } dialog textarea { min-height: 240px; }
 #notice { white-space: pre-wrap; margin: 10px 0; } #summary { font-size: 16px; margin: 10px 0; }
+.results { display: grid; gap: 8px; }
+.result { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px; background: #fbfbf9; cursor: pointer; text-align: left; width: 100%; }
+.result:hover { background: #f0fdf4; border-color: #86efac; }
+.history-list { max-height: 420px; overflow-y: auto; }
+.history-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: baseline; padding: 8px 0; border-bottom: 1px solid #f3f4f6; font-size: 14px; }
+.history-row .who { font-weight: 700; }
 [hidden] { display: none !important; } :focus-visible { outline: 2px solid #16a34a; outline-offset: 2px; }
 @media(max-width:760px) { main { padding: 14px; } .grid, .row, .quick { grid-template-columns: 1fr; } header { padding: 18px; } }
 </style>
@@ -67,6 +73,12 @@ dialog::backdrop { background: rgba(0,0,0,.35); } dialog textarea { min-height: 
 <label>Persona<select name="person" required disabled><option value="">Seleccionar persona</option></select></label>
 <label>Monto (MXN)<input name="amount" type="number" min="0.01" step="0.01" required></label>
 <label>Fecha del pago<input name="date" type="date" required></label>
+<label>Tipo de pago<select name="payMode"><option value="general">Abono general</option><option value="targeted">Pago a una cuenta</option><option value="split">Repartir entre cuentas</option></select></label>
+<label data-pay-target hidden>Cuenta<select name="payWeek"></select></label>
+<label data-pay-split hidden>Cuenta 1<select name="payWeekA"></select></label>
+<label data-pay-split hidden>Monto cuenta 1 (MXN)<input name="payAmountA" type="number" min="0.01" step="0.01"></label>
+<label data-pay-split hidden>Cuenta 2<select name="payWeekB"></select></label>
+<label data-pay-split hidden>Monto cuenta 2 (MXN)<input name="payAmountB" type="number" min="0.01" step="0.01"></label>
 <button type="submit" disabled>Registrar pago</button>
 <label>Filtrar personas<input id="payment-search" type="search" placeholder="Nombre o teléfono"></label>
 <label>Nota (opcional)<input name="note"></label>
@@ -74,6 +86,7 @@ dialog::backdrop { background: rgba(0,0,0,.35); } dialog textarea { min-height: 
 </section>
 <div class="toolbar">
 <label>Buscar cliente<input id="search" type="search" placeholder="Nombre o teléfono"></label>
+<label>Buscar producto<input id="product-search" type="search" placeholder="Nombre del producto"></label>
 <label>Ordenar personas<select id="sort"><option value="default">Orden: como siempre</option><option value="owed-desc" selected>Más adeudado primero</option><option value="owed-asc">Menos adeudado primero</option></select></label>
 <label>Semana de cobro que quieres revisar<input id="collection-week" type="date"></label>
 <button id="new-week" disabled>Nueva semana</button>
@@ -81,6 +94,23 @@ dialog::backdrop { background: rgba(0,0,0,.35); } dialog textarea { min-height: 
 <button id="import" disabled>Importar datos (JSON)</button>
 <input id="import-file" type="file" accept=".json,application/json" hidden>
 </div>
+<section class="panel" id="product-results" hidden>
+<h2>Resultados por producto</h2>
+<p id="product-count" class="muted"></p>
+<div id="product-list" class="results"></div>
+</section>
+<section class="panel" id="history-panel">
+<h2>Historial de pagos</h2>
+<div class="toolbar">
+<label>Fecha<input id="history-day" type="date"></label>
+<label>Desde<input id="history-from" type="date"></label>
+<label>Hasta<input id="history-to" type="date"></label>
+<label>Persona<select id="history-person"><option value="">Todas las personas</option></select></label>
+<button id="history-clear" type="button">Limpiar filtros</button>
+</div>
+<p id="history-summary" class="muted"></p>
+<div id="history-list" class="history-list"></div>
+</section>
 <p id="collection-label" class="muted"></p>
 <details class="panel"><summary>Agregar persona</summary>
 <form id="add-person"><div class="row">
@@ -194,8 +224,34 @@ function account(person, activeWeek) {
   installments.sort((a,b) => (a.due || a.week).localeCompare(b.due || b.week) || a.week.localeCompare(b.week) || a.index-b.index);
   const payments = records(person.payments).map(([id,p]) => ({id, ...p, paidOn: paymentDate(p)}));
   payments.sort((a,b) => (a.paidOn || '').localeCompare(b.paidOn || '') || a.id.localeCompare(b.id));
-  let credit = 0;
+  // Cuentas with assigned payments stay visible even when their last item moves out.
   for (const payment of payments) {
+    for (const alloc of (payment.allocations || [])) {
+      if (!validDate(alloc.week) || groups[alloc.week]) continue;
+      const plan = person.plans?.[alloc.week];
+      const configured = plan && WEEK_OPTIONS.includes(Number(plan.count)) && validDate(plan.firstDue);
+      groups[alloc.week] = {week: alloc.week, total: 0, unknown: 0, items: [], installments: [], plan: configured ? plan : null, empty: true};
+    }
+  }
+  const weekCredit = {};
+  // 1) Explicitly assigned amounts reserve their chosen weeks first.
+  for (const payment of payments) {
+    for (const alloc of (payment.allocations || [])) {
+      let remaining = cents(alloc.amount);
+      for (const installment of installments) {
+        if (installment.week !== alloc.week) continue;
+        const applied = Math.min(remaining, installment.amount - installment.paid);
+        installment.paid += applied;
+        remaining -= applied;
+        if (remaining === 0) break;
+      }
+      if (remaining > 0) weekCredit[alloc.week] = (weekCredit[alloc.week] || 0) + remaining;
+    }
+  }
+  // 2) General payments fill the remaining installments, oldest due first.
+  let generalCredit = 0;
+  for (const payment of payments) {
+    if ((payment.allocations || []).length) continue;
     let remaining = cents(payment.amount);
     for (const installment of installments) {
       const applied = Math.min(remaining, installment.amount - installment.paid);
@@ -203,15 +259,82 @@ function account(person, activeWeek) {
       remaining -= applied;
       if (remaining === 0) break;
     }
-    credit += remaining;
+    generalCredit += remaining;
   }
   const total = list(groups).reduce((sum,g) => sum+g.total,0);
   const paid = payments.reduce((sum,p) => sum+cents(p.amount),0);
   for (const group of list(groups)) {
-    group.balance = group.installments.reduce((sum,i) => sum+i.amount-i.paid,0);
+    group.paidApplied = group.installments.reduce((sum,i) => sum+i.paid,0);
+    group.credit = weekCredit[group.week] || 0;
+    group.balance = group.total - group.paidApplied;
     group.remainingCount = group.installments.filter(i => i.amount > i.paid).length;
+    group.nextDue = group.installments.find(i => i.amount > i.paid) || null;
   }
-  return {groups, installments, payments, total, paid, balance: Math.max(0,total-paid), credit};
+  const credit = generalCredit + list(groups).reduce((sum,g) => sum+g.credit,0);
+  // Overall balance is the net debt: what is still owed across all cuentas
+  // minus any credit. Per-week balances above stay gross per cuenta.
+  const balance = Math.max(0, total - paid);
+  return {groups, installments, payments, total, paid, balance, credit, generalCredit};
+}
+function validateAllocations(allocations, amount) {
+  if (allocations == null) return null;
+  if (!Array.isArray(allocations) || allocations.length < 1 || allocations.length > 2) {
+    throw Error('Las asignaciones del pago no son válidas.');
+  }
+  const weeks = new Set();
+  let sum = 0;
+  for (const alloc of allocations) {
+    if (!alloc || !validDate(alloc.week) || weeks.has(alloc.week)) throw Error('Las asignaciones del pago no son válidas.');
+    const value = parseAmount(alloc.amount);
+    if (value <= 0) throw Error('Las asignaciones del pago no son válidas.');
+    weeks.add(alloc.week);
+    sum += cents(value);
+  }
+  if (sum !== cents(amount)) throw Error('Las asignaciones deben sumar exactamente el monto del pago.');
+  return allocations.map(a => ({week: a.week, amount: parseAmount(a.amount)}));
+}
+function allocLabel(payment, labelFn) {
+  const allocs = payment.allocations || [];
+  if (!allocs.length) return 'Abono general';
+  if (allocs.length === 1) return 'Cuenta: ' + labelFn(allocs[0].week) + ' · ' + money(cents(allocs[0].amount));
+  return 'Reparto: ' + allocs.map(a => money(cents(a.amount)) + ' a ' + labelFn(a.week)).join(' · ');
+}
+function allAccountsMessage(person, activeWeek, labelFn) {
+  const result = account(person, activeWeek);
+  const lines = ['WD Ventas Men', person.name, ''];
+  const weeks = list(result.groups).sort((a,b) => a.week.localeCompare(b.week));
+  for (const group of weeks) {
+    lines.push('Cuenta · ' + labelFn(group.week));
+    lines.push(`Compras: ${money(group.total)} · Pagado: ${money(group.paidApplied)} · Saldo: ${money(group.balance)}`);
+    if (group.credit) lines.push('A favor en esta cuenta: ' + money(group.credit));
+    if (group.plan && group.nextDue) lines.push(`Próximo pago: ${money(group.nextDue.amount - group.nextDue.paid)} el ${readableDate(group.nextDue.due)}`);
+    lines.push('');
+  }
+  lines.push('Saldo total pendiente: ' + money(result.balance));
+  if (result.credit) lines.push('A favor total: ' + money(result.credit));
+  if (person.note) lines.push('', person.note);
+  return lines.join('\n');
+}
+function previewMove(person, itemId, destWeek, activeWeek) {
+  const item = person.items?.[itemId];
+  if (!item) throw Error('El artículo ya no existe.');
+  const originWeek = item.weekId || activeWeek;
+  if (destWeek === originWeek) throw Error('Elige una semana distinta a la actual.');
+  const before = account(person, activeWeek);
+  const clone = structuredClone(person);
+  clone.items[itemId].weekId = destWeek;
+  const after = account(clone, activeWeek);
+  return {item: {...item}, originWeek, destWeek, before, after};
+}
+function historyEntries(people) {
+  const entries = [];
+  for (const [key, person] of records(people)) {
+    for (const [id, payment] of records(person.payments)) {
+      entries.push({id, personKey: key, name: person.name, phone: person.phone, amount: payment.amount, paidOn: paymentDate(payment), note: payment.note || '', allocations: payment.allocations || null});
+    }
+  }
+  entries.sort((a,b) => (b.paidOn || '').localeCompare(a.paidOn || '') || a.name.localeCompare(b.name,'es'));
+  return entries;
 }
 function collectionStatus(result, start, today) {
   const end = addDays(start,6);
@@ -392,17 +515,218 @@ function exportData() {
   link.href=url;link.download=`wd-ventas-men-${today()}.json`;link.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
-async function registerPayment(key,value,date,note) {
+async function registerPayment(key,value,date,note,allocations) {
   const amount=parseAmount(value);
   if (amount <= 0) throw Error('El pago debe ser mayor que cero.');
   if (!validDate(date) || date > today()) throw Error('Selecciona la fecha real del pago, sin fechas futuras.');
+  const valid=validateAllocations(allocations,amount);
   const id=push(ref(database,path(key)+'/payments')).key;
   await changePerson(key,current=>{
     current.payments=current.payments || {};
-    current.payments[id]={amount,paidOn:date,date:new Date().toISOString(),note:note.trim()};
+    const record={amount,paidOn:date,date:new Date().toISOString(),note:note.trim()};
+    if (valid) record.allocations=valid;
+    current.payments[id]=record;
     return current;
   });
   notice('Pago registrado.');
+}
+function readPaymentMode(form, result) {
+  const mode = form.elements.payMode?.value || 'general';
+  if (mode === 'general') return null;
+  if (!result) throw Error('Selecciona primero a la persona.');
+  const total = parseAmount(form.elements.amount.value);
+  if (mode === 'targeted') {
+    const week = form.elements.payWeek?.value;
+    if (!week || !result.groups[week]) throw Error('Selecciona la cuenta para este pago.');
+    return validateAllocations([{week, amount: total}], total);
+  }
+  const weekA = form.elements.payWeekA?.value, weekB = form.elements.payWeekB?.value;
+  if (!weekA || !weekB || weekA === weekB) throw Error('Selecciona dos cuentas distintas para repartir el pago.');
+  if (!result.groups[weekA] || !result.groups[weekB]) throw Error('Selecciona dos cuentas válidas para repartir el pago.');
+  return validateAllocations([
+    {week: weekA, amount: parseAmount(form.elements.payAmountA.value)},
+    {week: weekB, amount: parseAmount(form.elements.payAmountB.value)}
+  ], total);
+}
+function setupPaymentMode(form, getResult) {
+  const mode = form.elements.payMode;
+  if (!mode) return {fillWeeks(){}, refresh(){}};
+  const targetFields = [...form.querySelectorAll('[data-pay-target]')];
+  const splitFields = [...form.querySelectorAll('[data-pay-split]')];
+  const fillWeeks = () => {
+    const result = getResult();
+    const weeks = result ? list(result.groups).sort((a,b) => a.week.localeCompare(b.week)) : [];
+    for (const select of [form.elements.payWeek, form.elements.payWeekA, form.elements.payWeekB]) {
+      if (!select) continue;
+      const selected = select.value;
+      select.replaceChildren();
+      for (const group of weeks) {
+        const option = element('option', weekText(group.week));
+        option.value = group.week;
+        select.append(option);
+      }
+      if ([...select.options].some(o => o.value === selected)) select.value = selected;
+    }
+  };
+  const refresh = () => {
+    const value = mode.value;
+    targetFields.forEach(n => n.hidden = value !== 'targeted');
+    splitFields.forEach(n => n.hidden = value !== 'split');
+    if (value !== 'general') fillWeeks();
+  };
+  mode.addEventListener('change', refresh);
+  refresh();
+  return {fillWeeks, refresh};
+}
+function paymentModeFields() {
+  const mode = selectField('Tipo de pago', [['general','Abono general'],['targeted','Pago a una cuenta'],['split','Repartir entre cuentas']]);
+  mode.input.name = 'payMode';
+  const target = selectField('Cuenta', []);
+  target.input.name = 'payWeek';
+  target.wrapper.hidden = true; target.wrapper.setAttribute('data-pay-target','');
+  const weekA = selectField('Cuenta 1', []);
+  weekA.input.name = 'payWeekA';
+  const amountA = field('Monto cuenta 1 (MXN)', 'number');
+  amountA.input.name = 'payAmountA';
+  const weekB = selectField('Cuenta 2', []);
+  weekB.input.name = 'payWeekB';
+  const amountB = field('Monto cuenta 2 (MXN)', 'number');
+  amountB.input.name = 'payAmountB';
+  for (const f of [weekA, amountA, weekB, amountB]) { f.wrapper.hidden = true; f.wrapper.setAttribute('data-pay-split',''); }
+  return {mode, target, weekA, amountA, weekB, amountB};
+}
+async function moveItemDialog(key, id) {
+  const item = person(key).items?.[id];
+  if (!item) throw Error('El artículo ya no existe.');
+  const originWeek = item.weekId || data.activeWeek;
+  const weeks = [...new Set([data.activeWeek, ...Object.keys(account(person(key), data.activeWeek).groups)])].sort().reverse();
+  const choices = weeks.filter(w => w !== originWeek);
+  if (!choices.length) throw Error('No hay otra semana para mover este artículo.');
+  const dialog = $('dialog');
+  dialog.replaceChildren();
+  dialog.append(element('h3', 'Cambiar semana'));
+  dialog.append(element('p', `${item.name} · ${item.price == null ? 'precio por confirmar' : money(cents(item.price))}`));
+  const weekField = selectField('Nueva semana', choices.map(w => [w, weekText(w)]));
+  const preview = element('div');
+  const updatePreview = () => {
+    const dest = weekField.input.value;
+    preview.replaceChildren();
+    try {
+      const {before, after} = previewMove(person(key), id, dest, data.activeWeek);
+      const emptyGroup = {total: 0, balance: 0, credit: 0};
+      const line = (label, g0, g1) => {
+        const row = element('p');
+        row.textContent = `${label}: ${money(g0.total)} · Saldo ${money(g0.balance)} → ${money(g1.total)} · Saldo ${money(g1.balance)}` + (g1.credit ? ` · A favor ${money(g1.credit)}` : '');
+        return row;
+      };
+      preview.append(
+        element('p', `De: ${weekText(originWeek)} → A: ${weekText(dest)}`),
+        line('Semana de origen', before.groups[originWeek] || emptyGroup, after.groups[originWeek] || emptyGroup),
+        line('Semana de destino', before.groups[dest] || emptyGroup, after.groups[dest] || emptyGroup),
+        element('p', `Total del cliente sin cambios: ${money(before.total)} · Pagado: ${money(before.paid)} · Saldo: ${money(before.balance)}`)
+      );
+    } catch (error) { preview.append(element('p', error.message)); }
+  };
+  weekField.input.addEventListener('change', updatePreview);
+  updatePreview();
+  const actions = element('div', null, 'actions');
+  actions.append(button('Cancelar', () => dialog.close()), button('Mover artículo', async () => {
+    const dest = weekField.input.value;
+    const {before, after} = previewMove(person(key), id, dest, data.activeWeek);
+    if (before.total !== after.total || before.paid !== after.paid || before.balance !== after.balance) throw Error('El cambio alteraría los totales del cliente. No se movió nada.');
+    await changePerson(key, current => {
+      if (!current.items?.[id]) return;
+      current.items[id].weekId = dest;
+      return current;
+    });
+    dialog.close();
+    notice('Artículo movido a ' + weekText(dest) + '.');
+  }));
+  dialog.append(weekField.wrapper, preview, actions);
+  dialog.showModal();
+}
+function renderProductResults() {
+  const section = $('product-results');
+  const listEl = $('product-list');
+  const countEl = $('product-count');
+  if (!data) return;
+  const query = normalize($('product-search').value.trim());
+  if (!query) { section.hidden = true; listEl.replaceChildren(); countEl.textContent = ''; return; }
+  const clientQuery = normalize($('search').value);
+  const clientDigits = clientQuery.replace(/\D/g, '');
+  const results = [];
+  for (const [key, value] of records(data.people || {})) {
+    const clientMatch = !clientQuery || normalize(value.name + ' ' + value.phone).includes(clientQuery) || (clientDigits && key.includes(clientDigits));
+    if (!clientMatch) continue;
+    const result = account(value, data.activeWeek);
+    for (const [id, item] of records(value.items)) {
+      if (!normalize(item.name || '').includes(query)) continue;
+      const week = item.weekId || data.activeWeek;
+      const group = result.groups[week];
+      results.push({key, name: value.name, item, id, week, balance: group ? group.balance : 0});
+    }
+  }
+  results.sort((a,b) => a.name.localeCompare(b.name,'es') || a.item.name.localeCompare(b.item.name,'es'));
+  section.hidden = false;
+  countEl.textContent = results.length ? `${results.length} ${results.length === 1 ? 'artículo' : 'artículos'}` : 'Sin resultados para este producto.';
+  listEl.replaceChildren();
+  for (const r of results) {
+    const node = element('button', null, 'result');
+    node.type = 'button';
+    node.append(
+      element('strong', r.item.name),
+      element('span', r.item.price == null ? 'precio por confirmar' : money(cents(r.item.price))),
+      element('span', r.name),
+      element('span', weekText(r.week), 'muted'),
+      element('span', `Saldo de la semana: ${money(r.balance)}`, 'muted')
+    );
+    node.addEventListener('click', () => {
+      const view = cards.get(r.key);
+      if (view?.openWeek) view.openWeek(r.week);
+    });
+    listEl.append(node);
+  }
+}
+function refreshHistoryPerson() {
+  const select = $('history-person'), selected = select.value;
+  select.replaceChildren();
+  const all = element('option', 'Todas las personas'); all.value = ''; select.append(all);
+  for (const [key, value] of records(data?.people).sort((a,b) => a[1].name.localeCompare(b[1].name,'es'))) {
+    const option = element('option', value.name); option.value = key; select.append(option);
+  }
+  if ([...select.options].some(o => o.value === selected)) select.value = selected;
+}
+function renderHistory() {
+  const listEl = $('history-list');
+  const summary = $('history-summary');
+  if (!data) return;
+  let entries = historyEntries(data.people || {});
+  const day = $('history-day').value;
+  const from = $('history-from').value;
+  const to = $('history-to').value;
+  const who = $('history-person').value;
+  if (who) entries = entries.filter(e => e.personKey === who);
+  if (day) entries = entries.filter(e => e.paidOn === day);
+  else {
+    if (from) entries = entries.filter(e => e.paidOn && e.paidOn >= from);
+    if (to) entries = entries.filter(e => e.paidOn && e.paidOn <= to);
+  }
+  const customers = new Set(entries.map(e => e.personKey)).size;
+  const total = entries.reduce((sum, e) => sum + cents(e.amount), 0);
+  summary.textContent = `${entries.length} ${entries.length === 1 ? 'pago' : 'pagos'} · ${customers} ${customers === 1 ? 'persona' : 'personas'} · Total recibido: ${money(total)}` + (day ? ` · Fecha: ${readableDate(day)}` : '');
+  listEl.replaceChildren();
+  if (!entries.length) { listEl.append(element('p', 'Sin pagos para estos filtros.', 'muted')); return; }
+  for (const entry of entries) {
+    const row = element('div', null, 'history-row');
+    row.append(
+      element('span', entry.name, 'who'),
+      element('span', money(cents(entry.amount))),
+      element('span', entry.paidOn ? readableDate(entry.paidOn) : 'Fecha por confirmar', 'muted'),
+      element('span', allocLabel(entry, weekText), 'muted')
+    );
+    if (entry.note) row.append(element('span', entry.note, 'muted'));
+    listEl.append(row);
+  }
 }
 function createItem(key,id) {
   const node=element('article',null,'item');
@@ -428,7 +752,7 @@ function createItem(key,id) {
     try { const photo=await uploadPhoto(file.files[0]);if(photo)await edit('photo',photo); }
     catch(error){failure(error);} finally{file.value='';}
   });
-  actions.append(button('Cambiar foto',()=>file.click()),button('Quitar',async()=>{
+  actions.append(button('Cambiar semana',()=>moveItemDialog(key,id)),button('Cambiar foto',()=>file.click()),button('Quitar',async()=>{
     if (!await confirmDialog('¿Quitar este artículo y recalcular su plan de pago?')) return;
     await changePerson(key,current=>{if(current.items)delete current.items[id];return current;});
   }));node.append(file);
@@ -482,6 +806,7 @@ function createCard(key) {
   });
   menuItems.append(
     button('Resumen de cuenta',()=>{menu.open=false;messageDialog(accountMessage(person(key),chosenGroup(),weekText(purchaseWeek.input.value)),person(key).phone);}),
+    button('Resumen de todas las cuentas',()=>{menu.open=false;messageDialog(allAccountsMessage(person(key),data.activeWeek,weekText),person(key).phone);}),
     button('Recordatorio de pago',()=>{menu.open=false;messageDialog('Te espero con tu pago',person(key).phone);}),
     overdueButton,
     button('Confirmación de pago',()=>{
@@ -526,8 +851,16 @@ function createCard(key) {
   });addSection.append(addForm);body.append(addSection);
   const history=element('section',null,'section');body.append(history);
   const paymentForm=element('form');const amount=field('Monto','number',true),paidOn=field('Fecha del pago','date',true),paymentNote=field('Nota (opcional)');paidOn.input.value=today();
-  paymentForm.append(element('h3','Registrar pago'),amount.wrapper,paidOn.wrapper,paymentNote.wrapper,submitButton('Registrar pago'));
-  handleSubmit(paymentForm,async()=>{await registerPayment(key,amount.input.value,paidOn.input.value,paymentNote.input.value);amount.input.value='';paymentNote.input.value='';});body.append(paymentForm);
+  amount.input.name='amount';
+  const modeFields=paymentModeFields();
+  paymentForm.append(element('h3','Registrar pago'),amount.wrapper,paidOn.wrapper,paymentNote.wrapper,modeFields.mode.wrapper,modeFields.target.wrapper,modeFields.weekA.wrapper,modeFields.amountA.wrapper,modeFields.weekB.wrapper,modeFields.amountB.wrapper,submitButton('Registrar pago'));
+  setupPaymentMode(paymentForm,()=>account(person(key),data.activeWeek));
+  handleSubmit(paymentForm,async()=>{
+    const allocations=readPaymentMode(paymentForm,account(person(key),data.activeWeek));
+    await registerPayment(key,amount.input.value,paidOn.input.value,paymentNote.input.value,allocations);
+    amount.input.value='';paymentNote.input.value='';
+    modeFields.amountA.input.value='';modeFields.amountB.input.value='';
+  });body.append(paymentForm);
   purchaseWeek.input.addEventListener('change',()=>{planDirty=false;refresh(person(key));});
   let selectedActiveWeek;
   function refresh(value){
@@ -552,36 +885,47 @@ function createCard(key) {
     if(selectedActiveWeek && selectedActiveWeek!==data.activeWeek){purchaseWeek.input.value=data.activeWeek;planDirty=false;}
     selectedActiveWeek=data.activeWeek;
     const group=result.groups[purchaseWeek.input.value];
-    weekAccount.textContent=group?`Compras: ${money(group.total)} · Pendiente de esta semana de compras: ${money(group.balance)}`:'Sin compras en esta semana.';
+    weekAccount.textContent=group?`Compras: ${money(group.total)} · Pendiente de esta semana de compras: ${money(group.balance)}`+(group.credit?` · A favor: ${money(group.credit)}`:''):'Sin compras en esta semana.';
     const visibleItems=Object.fromEntries((group?.items || []).map(item=>[item.id,item]));
     for(const [id,view] of itemViews){if(!visibleItems[id]){view.node.remove();itemViews.delete(id);}}
     for(const [id,value] of records(visibleItems)){let view=itemViews.get(id);if(!view){view=createItem(key,id);itemViews.set(id,view);items.append(view.node);}view.refresh(value);}
     if(!planDirty){count.input.value=group?.plan?.count || '';firstDue.input.value=group?.plan?.firstDue || '';}
     planInfo.replaceChildren();
     if(group?.plan){
-      const unpaid=group.installments.filter(i=>i.amount>i.paid);
-      const overdue=unpaid.filter(i=>i.due<today()).length;
-      planInfo.append(element('p',`${unpaid.length} pagos pendientes${overdue?` (${overdue} vencidos)`:''}. Último vencimiento programado: ${readableDate(group.installments.at(-1).due)}.`));
-      if(unpaid.length){
-        const lastDue=unpaid.at(-1).due;
-        const weeksLeft=Math.max(0,Math.ceil((Date.parse(lastDue+'T12:00:00Z')-Date.parse(today()+'T12:00:00Z'))/(7*86400000)));
-        planInfo.append(element('p',`${weeksLeft} semanas de calendario hasta el último vencimiento pendiente.`));
+      if(!group.installments.length){
+        planInfo.append(element('p','Esta cuenta quedó sin artículos. Su plan se conserva y los pagos asignados quedan como a favor.'));
+      } else {
+        const unpaid=group.installments.filter(i=>i.amount>i.paid);
+        const overdue=unpaid.filter(i=>i.due<today()).length;
+        planInfo.append(element('p',`${unpaid.length} pagos pendientes${overdue?` (${overdue} vencidos)`:''}. Último vencimiento programado: ${readableDate(group.installments.at(-1).due)}.`));
+        if(unpaid.length){
+          const lastDue=unpaid.at(-1).due;
+          const weeksLeft=Math.max(0,Math.ceil((Date.parse(lastDue+'T12:00:00Z')-Date.parse(today()+'T12:00:00Z'))/(7*86400000)));
+          planInfo.append(element('p',`${weeksLeft} semanas de calendario hasta el último vencimiento pendiente.`));
+        }
+        const table=element('table');
+        const header=element('tr');for(const text of ['Pago','Vence','Importe','Pendiente'])header.append(element('th',text));table.append(header);
+        for(const installment of group.installments){const row=element('tr');for(const text of [installment.index+1,readableDate(installment.due),money(installment.amount),money(installment.amount-installment.paid)])row.append(element('td',text));table.append(row);}planInfo.append(table);
       }
-      const table=element('table');
-      const header=element('tr');for(const text of ['Pago','Vence','Importe','Pendiente'])header.append(element('th',text));table.append(header);
-      for(const installment of group.installments){const row=element('tr');for(const text of [installment.index+1,readableDate(installment.due),money(installment.amount),money(installment.amount-installment.paid)])row.append(element('td',text));table.append(row);}planInfo.append(table);
     }else planInfo.textContent='Selecciona un plan y la fecha del primer pago para calcular vencimientos.';
     history.replaceChildren(element('h3','Historial por semana'));
     const table=element('table');const header=element('tr');for(const text of ['Compras de semana','Total','Pendiente'])header.append(element('th',text));table.append(header);
     for(const group of list(result.groups).sort((a,b)=>a.week.localeCompare(b.week))){const row=element('tr');for(const text of [weekText(group.week),money(group.total),money(group.balance)])row.append(element('td',text));table.append(row);}
     history.append(table,element('h3','Pagos registrados'));
     for(const payment of [...result.payments].reverse()){
-      const row=element('div',null,'payment');row.append(element('span',`${payment.paidOn?readableDate(payment.paidOn):'Fecha por confirmar'} · ${money(cents(payment.amount))}${payment.note?' · '+payment.note:''} `),button('Quitar pago',async()=>{
+      const row=element('div',null,'payment');row.append(element('span',`${payment.paidOn?readableDate(payment.paidOn):'Fecha por confirmar'} · ${money(cents(payment.amount))} · ${allocLabel(payment,weekText)}${payment.note?' · '+payment.note:''} `),button('Quitar pago',async()=>{
         if(await confirmDialog('¿Quitar este pago y recalcular el saldo?'))await changePerson(key,current=>{if(current.payments)delete current.payments[payment.id];return current;});
       }));history.append(row);
     }
   }
-  return {node,refresh};
+  function openWeek(week) {
+    body.hidden=false;
+    name.setAttribute('aria-expanded','true');
+    refresh(person(key));
+    if ([...purchaseWeek.input.options].some(o => o.value === week)) { purchaseWeek.input.value = week; refresh(person(key)); }
+    node.scrollIntoView({block: 'nearest'});
+  }
+  return {node,refresh,openWeek};
 }
 function refreshPaymentDropdown(){
   const select=$('quick-payment').elements.person,selected=select.value;
@@ -611,21 +955,35 @@ function render(){
   if(mode==='owed-desc')order.sort((a,b)=>account(b[1],data.activeWeek).balance-account(a[1],data.activeWeek).balance);
   else if(mode==='owed-asc')order.sort((a,b)=>account(a[1],data.activeWeek).balance-account(b[1],data.activeWeek).balance);
   for(const [key] of order){const view=cards.get(key);if(view)$('people').append(view.node);}
-  filterCards();refreshPaymentDropdown();
+  filterCards();refreshPaymentDropdown();refreshHistoryPerson();renderHistory();renderProductResults();
 }
 function filterCards(){
   const query=normalize($('search').value),digits=query.replace(/\D/g,'');let visible=0;
   for(const [key,view] of cards){const value=person(key);const matches=!query || normalize(value.name+' '+value.phone).includes(query) || (digits && key.includes(digits));view.node.hidden=!matches;if(matches)visible++;}
   $('empty').hidden=visible>0;
 }
-$('search').addEventListener('input',filterCards);
+$('search').addEventListener('input',()=>{filterCards();renderProductResults();});
+$('product-search').addEventListener('input',renderProductResults);
 $('sort').addEventListener('change',()=>{render();});
 $('payment-search').addEventListener('input',refreshPaymentDropdown);
 $('collection-week').addEventListener('change',()=>{if(validDate($('collection-week').value))render();});
+for (const id of ['history-day','history-from','history-to']) $(id).addEventListener('change',renderHistory);
+$('history-person').addEventListener('change',renderHistory);
+$('history-clear').addEventListener('click',()=>{$('history-day').value='';$('history-from').value='';$('history-to').value='';$('history-person').value='';renderHistory();});
 handleSubmit($('quick-payment'),async()=>{
-  const form=$('quick-payment');await registerPayment(form.elements.person.value,form.elements.amount.value,form.elements.date.value,form.elements.note.value);
+  const form=$('quick-payment');
+  const key=form.elements.person.value;
+  const allocations=readPaymentMode(form,key?account(person(key),data.activeWeek):null);
+  await registerPayment(key,form.elements.amount.value,form.elements.date.value,form.elements.note.value,allocations);
   form.elements.amount.value='';form.elements.note.value='';
+  if (form.elements.payAmountA) form.elements.payAmountA.value='';
+  if (form.elements.payAmountB) form.elements.payAmountB.value='';
 });
+const quickMode=setupPaymentMode($('quick-payment'),()=>{
+  const key=$('quick-payment').elements.person.value;
+  return key?account(person(key),data.activeWeek):null;
+});
+$('quick-payment').elements.person.addEventListener('change',()=>quickMode.fillWeeks());
 handleSubmit($('add-person'),async()=>{
   const form=$('add-person'),name=form.elements.name.value.trim(),phone=form.elements.phone.value.trim(),key=phoneKey(phone);
   if(!name)throw Error('Escribe un nombre.');
@@ -663,6 +1021,15 @@ function validateBackup(raw){
     for(const [id,payment] of records(value.payments)){
       if(!/^[A-Za-z0-9_-]+$/.test(id) || !payment || parseAmount(payment.amount)<=0)throw Error('Pago inválido.');
       if(!paymentDate(payment))throw Error('Hay un pago sin fecha válida.');
+      if(payment.allocations!==undefined){
+        if(!Array.isArray(payment.allocations) || !payment.allocations.length || payment.allocations.length>2)throw Error('Asignación de pago inválida.');
+        let sum=0;const seenWeeks=new Set();
+        for(const alloc of payment.allocations){
+          if(!alloc || !validDate(alloc.week) || seenWeeks.has(alloc.week) || parseAmount(alloc.amount)<=0)throw Error('Asignación de pago inválida.');
+          seenWeeks.add(alloc.week);sum+=cents(alloc.amount);
+        }
+        if(sum!==cents(payment.amount))throw Error('Las asignaciones no suman el monto del pago.');
+      }
     }
     for(const [week,plan] of records(value.plans))if(!validDate(week) || !WEEK_OPTIONS.includes(Number(plan.count)) || !validDate(plan.firstDue))throw Error('Plan de pago inválido.');
     result.people[key]=value;
