@@ -349,6 +349,9 @@ function accountMessage(person, group, label) {
   const lines = ['WD Ventas Men', person.name, '', 'Compras de semana · ' + label];
   for (const item of group.items) lines.push(`• ${item.name} — ${item.price == null ? 'precio por confirmar' : money(cents(item.price))}`);
   lines.push('', 'Total: ' + money(group.total));
+  lines.push('Pagado: ' + money(group.paidApplied));
+  lines.push('Saldo: ' + money(group.balance));
+  if (group.credit) lines.push('A favor: ' + money(group.credit));
   if (group.unknown) lines.push('Hay artículos con precio por confirmar.');
   if (group.plan) {
     const count = Number(group.plan.count);
