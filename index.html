@@ -105,6 +105,7 @@ dialog::backdrop { background: rgba(0,0,0,.35); } dialog textarea { min-height: 
 <label>Fecha<input id="history-day" type="date"></label>
 <label>Desde<input id="history-from" type="date"></label>
 <label>Hasta<input id="history-to" type="date"></label>
+<label>Semana<select id="history-week"><option value="">Todas las semanas</option></select></label>
 <label>Persona<select id="history-person"><option value="">Todas las personas</option></select></label>
 <button id="history-clear" type="button">Limpiar filtros</button>
 </div>
@@ -699,6 +700,16 @@ function refreshHistoryPerson() {
   }
   if ([...select.options].some(o => o.value === selected)) select.value = selected;
 }
+function refreshHistoryWeek() {
+  const select = $('history-week'), selected = select.value;
+  select.replaceChildren();
+  const all = element('option', 'Todas las semanas'); all.value = ''; select.append(all);
+  const weeks = [...new Set(historyEntries(data?.people || {}).map(e => e.paidOn).filter(Boolean).map(monday))].sort();
+  for (const week of weeks) {
+    const option = element('option', weekLabel(week)); option.value = week; select.append(option);
+  }
+  if ([...select.options].some(o => o.value === selected)) select.value = selected;
+}
 function renderHistory() {
   const listEl = $('history-list');
   const summary = $('history-summary');
@@ -707,16 +718,18 @@ function renderHistory() {
   const day = $('history-day').value;
   const from = $('history-from').value;
   const to = $('history-to').value;
+  const week = $('history-week').value;
   const who = $('history-person').value;
   if (who) entries = entries.filter(e => e.personKey === who);
   if (day) entries = entries.filter(e => e.paidOn === day);
+  else if (week) entries = entries.filter(e => e.paidOn && monday(e.paidOn) === week);
   else {
     if (from) entries = entries.filter(e => e.paidOn && e.paidOn >= from);
     if (to) entries = entries.filter(e => e.paidOn && e.paidOn <= to);
   }
   const customers = new Set(entries.map(e => e.personKey)).size;
   const total = entries.reduce((sum, e) => sum + cents(e.amount), 0);
-  summary.textContent = `${entries.length} ${entries.length === 1 ? 'pago' : 'pagos'} · ${customers} ${customers === 1 ? 'persona' : 'personas'} · Total recibido: ${money(total)}` + (day ? ` · Fecha: ${readableDate(day)}` : '');
+  summary.textContent = `${entries.length} ${entries.length === 1 ? 'pago' : 'pagos'} · ${customers} ${customers === 1 ? 'persona' : 'personas'} · Total recibido: ${money(total)}` + (day ? ` · Fecha: ${readableDate(day)}` : week ? ` · ${weekLabel(week)}` : '');
   listEl.replaceChildren();
   if (!entries.length) { listEl.append(element('p', 'Sin pagos para estos filtros.', 'muted')); return; }
   for (const entry of entries) {
@@ -958,7 +971,7 @@ function render(){
   if(mode==='owed-desc')order.sort((a,b)=>account(b[1],data.activeWeek).balance-account(a[1],data.activeWeek).balance);
   else if(mode==='owed-asc')order.sort((a,b)=>account(a[1],data.activeWeek).balance-account(b[1],data.activeWeek).balance);
   for(const [key] of order){const view=cards.get(key);if(view)$('people').append(view.node);}
-  filterCards();refreshPaymentDropdown();refreshHistoryPerson();renderHistory();renderProductResults();
+  filterCards();refreshPaymentDropdown();refreshHistoryPerson();refreshHistoryWeek();renderHistory();renderProductResults();
 }
 function filterCards(){
   const query=normalize($('search').value),digits=query.replace(/\D/g,'');let visible=0;
@@ -970,9 +983,10 @@ $('product-search').addEventListener('input',renderProductResults);
 $('sort').addEventListener('change',()=>{render();});
 $('payment-search').addEventListener('input',refreshPaymentDropdown);
 $('collection-week').addEventListener('change',()=>{if(validDate($('collection-week').value))render();});
-for (const id of ['history-day','history-from','history-to']) $(id).addEventListener('change',renderHistory);
+for (const id of ['history-day','history-from','history-to']) $(id).addEventListener('change',()=>{$('history-week').value='';renderHistory();});
+$('history-week').addEventListener('change',()=>{$('history-day').value='';$('history-from').value='';$('history-to').value='';renderHistory();});
 $('history-person').addEventListener('change',renderHistory);
-$('history-clear').addEventListener('click',()=>{$('history-day').value='';$('history-from').value='';$('history-to').value='';$('history-person').value='';renderHistory();});
+$('history-clear').addEventListener('click',()=>{$('history-day').value='';$('history-from').value='';$('history-to').value='';$('history-week').value='';$('history-person').value='';renderHistory();});
 handleSubmit($('quick-payment'),async()=>{
   const form=$('quick-payment');
   const key=form.elements.person.value;
